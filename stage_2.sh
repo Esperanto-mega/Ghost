@@ -40,4 +40,4 @@ torchrun --nproc_per_node=2 --master_port=33324 finetune.py \
     --head_items $HEAD_ITEMS \
     --embed_file $EMBED_FILE \
     --negative_k $K \
-    
+    --negative_cache_dir "${NEGATIVE_CACHE_DIR:-}"

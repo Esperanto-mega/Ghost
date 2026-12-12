@@ -23,6 +23,54 @@ def evaluation_indices(size, rank, world_size):
     return order[rank::world_size].tolist()
 
 
+def generate_batch(model, tokenizer, inputs, targets, args, device, max_k, all_items, batch_limit):
+    # Filtering can promote a candidate from below the metric cutoff.
+    rerank = all_items is not None and args.num_beams > 1
+    k = args.num_beams if rerank else min(args.num_beams, max_k)
+    results = []
+    start = 0
+    while start < len(targets):
+        stop = min(start + batch_limit, len(targets))
+        ids = inputs["input_ids"][start:stop]
+        mask = inputs["attention_mask"][start:stop]
+        if stop - start < len(targets):
+            # After splitting a left-padded batch, drop any newly redundant padding.
+            width = int(mask.sum(1).max())
+            ids, mask = ids[:, -width:], mask[:, -width:]
+        if ids.size(0) > 1 and model.generation_config.repetition_penalty not in (None, 1.0):
+            # The penalty reads IDs without the attention mask. Reuse a token already
+            # in each prompt so padding adds nothing to its set of repeated tokens.
+            ids = torch.where(mask.bool(), ids, ids[:, -1:])
+        try:
+            output = model.generate(
+                input_ids=ids.to(device, non_blocking=True),
+                attention_mask=mask.to(device, non_blocking=True),
+                max_new_tokens=10,
+                num_beams=args.num_beams,
+                num_return_sequences=k,
+                length_penalty=args.length_penalty,
+                output_scores=rerank,
+                return_dict_in_generate=rerank,
+                early_stopping=True,
+            )
+        except torch.cuda.OutOfMemoryError:
+            if stop - start == 1:
+                raise
+            batch_limit = (stop - start) // 2
+            print(f"CUDA OOM, retrying with batch size {batch_limit} and {args.num_beams} beams.")
+            continue
+
+        sequences = output.sequences if rerank else output
+        scores = output.sequences_scores.tolist() if rerank else None
+        response_ids = sequences[:, ids.size(1):].cpu().tolist()
+        del output, sequences
+        predictions = tokenizer.batch_decode(response_ids, skip_special_tokens=True)
+        results.extend(get_topk_results(predictions, scores, targets[start:stop], k, all_items))
+        start = stop
+
+    return results, batch_limit
+
+
 def test_ddp(args):
 
     set_seed(args.seed)
@@ -78,13 +126,12 @@ def test_ddp(args):
         raise ValueError("Evaluation dataset is empty")
     ddp_sampler = evaluation_indices(len(test_data), rank, world_size)
 
+    if args.test_batch_size > 1 and args.test_task.lower() == "seqrec":
+        # Each released SID token starts with '<'. Group similar histories within the shard.
+        ddp_sampler.sort(key=lambda i: test_data.inter_data[i]["inters"].count("<"), reverse=True)
+
     collator = TestCollator(args, tokenizer)
-    all_items = test_data.get_all_items()
-
-
-    prefix_allowed_tokens = test_data.get_prefix_allowed_tokens_fn(tokenizer)
-
-
+    all_items = test_data.get_all_items() if args.filter_items else None
     test_loader = DataLoader(test_data, batch_size=args.test_batch_size, collate_fn=collator,
                              sampler=ddp_sampler, num_workers=2, pin_memory=True)
     
@@ -113,6 +160,9 @@ def test_ddp(args):
         print("data num:", len(test_data))
 
     model.eval()
+    if rank == 0:
+        print("Checkpoint generation settings:", model.generation_config)
+    batch_limit = args.test_batch_size
 
     metrics = args.metrics.split(",")
     all_prompt_results =[]
@@ -124,43 +174,10 @@ def test_ddp(args):
 
             test_loader.dataset.set_prompt(prompt_id)
             stats = EvaluationMetrics(metrics)
-            for batch in tqdm(test_loader):
-                inputs = batch[0].to(device)
-                targets = batch[1] # 'targets' is semantic id
-                # print('target:',targets)
-                num_beams = args.num_beams
-                while True:
-                    try:
-                        output = model.generate(
-                            input_ids=inputs["input_ids"],
-                            attention_mask=inputs["attention_mask"],
-                            max_new_tokens=10,
-                            # prefix_allowed_tokens_fn=prefix_allowed_tokens,
-                            num_beams=num_beams,
-                            num_return_sequences=num_beams,
-                            length_penalty=args.length_penalty,
-                            output_scores=True,
-                            return_dict_in_generate=True,
-                            early_stopping=True,
-                        )
-                        break
-                    except torch.cuda.OutOfMemoryError as e:
-                        print("Out of memory!")
-                        num_beams = num_beams -1
-                        print("Beam:", num_beams)
-                    except Exception:
-                        raise RuntimeError
-
-                output_ids = output["sequences"]
-                scores = output["sequences_scores"]
-
-                output = tokenizer.batch_decode(
-                    output_ids, skip_special_tokens=True
+            for inputs, targets in tqdm(test_loader):
+                topk_res, batch_limit = generate_batch(
+                    model, tokenizer, inputs, targets, args, device, stats.max_k, all_items, batch_limit
                 )
-
-                topk_res = get_topk_results(output, scores, targets, num_beams,
-                                            all_items=all_items if args.filter_items else None)
-
                 stats.update(topk_res, targets, head_ids, tail_ids, token_popularity)
 
             # Independent shards can have different lengths, including zero batches.
@@ -183,7 +200,9 @@ def test_ddp(args):
         min_results = {}
         max_results = {}
 
-        all_metrics_to_summary = metrics + [f"Head_{m}" for m in metrics] + [f"Tail_{m}" for m in metrics] + [f"GU_head@{k}" for k in [1, 5, 10]] + [f"GU_tail@{k}" for k in [1, 5, 10]] + [f"MGU@{k}" for k in [1, 5, 10]] + [f"ARP@{k}" for k in [1, 5, 10]]
+        all_metrics_to_summary = metrics + [f"{group}_{m}" for group in ("Head", "Tail") for m in metrics]
+        all_metrics_to_summary += [f"{name}@{k}" for name in ("GU_head", "GU_tail", "MGU", "ARP")
+                                   for k in EvaluationMetrics.exposure_cutoffs]
         
         for m in all_metrics_to_summary:
             if m in all_prompt_results[0]:

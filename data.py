@@ -1,7 +1,11 @@
 import copy
+import hashlib
 import random
 import argparse
 import os
+import tempfile
+from pathlib import Path
+from filelock import FileLock
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset
@@ -125,28 +129,20 @@ class SeqRecDataset(BaseDataset):
         self.prompts = all_prompt["seqrec"]
         
         if self.mode == 'train':
-            if os.path.exists(args.head_items):
-                with open(args.head_items, 'r') as f:
-                    self.head_items = set(json.load(f))
-            else:
-                self.head_items = set()
-            print(f"Loaded {len(self.head_items)} head items.")
-
-        if self.mode == 'train':
             self.embedding_file = args.embed_file
             self.negative_k = args.negative_k
-            self.hard_negative_map = {} 
+            if not self.embedding_file or self.negative_k < 1:
+                raise ValueError("SeqRec training requires --embed_file and a positive --negative_k")
+            with open(args.head_items) as f:
+                self.head_items = set(map(int, json.load(f)))
+            self.hard_negative_map = {}
 
         # load data
         self._load_data()
         self._remap_items()
-        
-        if self.mode == 'train' and self.embedding_file:
-            # self._init_hard_negative_pool()
-            self._init_hard_negative_pool_v2()
-        
-        # load data
+
         if self.mode == 'train':
+            self._load_hard_negative_pool()
             self.inter_data = self._process_train_data()
         elif self.mode == 'valid':
             self.sample_valid = args.sample_valid
@@ -238,10 +234,63 @@ class SeqRecDataset(BaseDataset):
                 neg_tensor_idxs = head_indices_tensor[topk_indices[j]].tolist()
                 self.hard_negative_map[str(original_tensor_idx)] = [str(x) for x in neg_tensor_idxs]
 
+    def _load_hard_negative_pool(self, candidate_pool_size=50):
+        heads = {i for i in self.indices if int(i) in self.head_items}
+        tails = self.indices.keys() - heads
+        if not heads or not tails:
+            raise ValueError("AUO requires both head and tail items in the index. Check --head_items")
+
+        cache_dir = getattr(self.args, "negative_cache_dir", None)
+        if cache_dir == "off":
+            self._init_hard_negative_pool_v2(candidate_pool_size)
+            return
+
+        # Preserve index order because it affects top-k tie breaking.
+        settings = ["auo-v2", self.negative_k, candidate_pool_size, sorted(heads), self.indices]
+        digest = hashlib.sha256(json.dumps(settings).encode())
+        with open(self.embedding_file, "rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(block)
+        directory = Path(cache_dir or os.path.join(self.data_path, ".ghost-cache"))
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"negatives-{digest.hexdigest()}.json"
+
+        def load_cached():
+            try:
+                with path.open() as f:
+                    pool = json.load(f)
+            except (FileNotFoundError, ValueError):
+                return False
+            if not isinstance(pool, dict) or pool.keys() != self.indices.keys():
+                return False
+            for item, candidates in pool.items():
+                group = tails if item in heads else heads
+                expected = min(self.negative_k, candidate_pool_size, len(group))
+                if (not isinstance(candidates, list) or len(candidates) != expected
+                        or not all(isinstance(i, str) and i in group for i in candidates)
+                        or len(set(candidates)) != expected):
+                    return False
+            self.hard_negative_map = pool
+            print(f"Loaded hard negatives from {path}")
+            return True
+
+        if load_cached():
+            return
+        # The first rank builds the table. Readers only see complete files.
+        with FileLock(str(path) + ".lock"):
+            if load_cached():
+                return
+            self._init_hard_negative_pool_v2(candidate_pool_size)
+            with tempfile.TemporaryDirectory(dir=directory) as tmp:
+                temp_path = Path(tmp) / path.name
+                with temp_path.open("w") as f:
+                    json.dump(self.hard_negative_map, f, separators=(",", ":"))
+                temp_path.replace(path)
+
     def _init_hard_negative_pool_v2(self, candidate_pool_size=50):
 
         print(f"Loading embeddings from {self.embedding_file}...")
-        item_embeddings = torch.load(self.embedding_file, map_location='cpu')
+        item_embeddings = torch.load(self.embedding_file, map_location='cpu', weights_only=True)
         item_embeddings = torch.nn.functional.normalize(item_embeddings, p=2, dim=1)
         
         all_item_ids = list(self.indices.keys()) # string IDs
@@ -339,20 +388,8 @@ class SeqRecDataset(BaseDataset):
                 self.hard_negative_map[str(original_tensor_idx)] = selected_negatives
     
     def _get_negative_item(self, target_item_id):
-
-        if self.embedding_file and target_item_id in self.hard_negative_map:
-            candidates = self.hard_negative_map[target_item_id]
-            neg_item_id = random.choice(candidates)
-            return "".join(self.indices[neg_item_id])
-
-        self._init_hard_negative_pool_v2()
-        # self._init_hard_negative_pool()
-        # self._init_negative_pool()
-        while True:
-            neg_item_id = random.choice(self.all_item_ids)
-
-            if neg_item_id != target_item_id:
-                return "".join(self.indices[neg_item_id])
+        neg_item_id = random.choice(self.hard_negative_map[target_item_id])
+        return "".join(self.indices[neg_item_id])
 
     def _process_train_data(self):
         inter_data = []

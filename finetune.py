@@ -132,7 +132,10 @@ def train(args):
         tokenizer.save_pretrained(args.output_dir)
         config.save_pretrained(args.output_dir)
 
-    collator = ULCollator(args, tokenizer)
+    indices = None
+    if config.model_type == "qwen2" and args.tasks.lower() == "seqrec":
+        indices = train_data.datasets[0].indices
+    collator = ULCollator(args, tokenizer, indices=indices)
 
     model_cls = AutoModelForCausalLM
     if args.only_train_response and config.model_type == "qwen2":

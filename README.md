@@ -15,9 +15,9 @@ These entries come from the released `Instruments` index. The raw ID is the key 
 | 1635 | On-Stage MY320 microphone clip (head) | `<a_30><b_170><c_159><d_30><p_1>` |
 | 4 | PylePro PDMIK4 dynamic microphone (tail) | `<a_30><b_170><c_159><d_30><e_143><f_232><p_1>` |
 
-1. **Give related items a shared prefix with SKT.** Skeleton-founded tokenization first applies residual K-means to the text embeddings of frequently observed *head* items. Each *tail* item borrows the four-token prefix of its nearest head item. Two more tokens encode the difference between the tail embedding and the reconstruction of that prefix. The microphone above shares four tokens with the clip and adds `<e_143><f_232>`. A final `<p_…>` token distinguishes items that would otherwise have identical codes. [SKT implementation](https://github.com/Esperanto-mega/Ghost/blob/main/RQ-KMeans/main.py)
-2. **Teach the language model what the tokens mean.** The warm-up stage adds SID tokens to the vocabulary. Its five tasks connect item text with SIDs in both directions, combine item text and interaction history for recommendation, retrieve items from queries, and describe user preferences. [Warm-up code](https://github.com/Esperanto-mega/Ghost/blob/main/warm_up.py)
-3. **Distinguish competing items with AUO.** Asymmetric unlikelihood optimization raises the likelihood of the observed next item and penalizes tokens in a sampled alternative. The paper focuses on popular items competing with relevant tail targets. The released sampler builds pools in both directions, across the head/tail split. It retrieves up to 50 neighbors by embedding similarity, keeps K candidates with the shortest shared SID prefixes, and samples one per training example. [Negative sampling](https://github.com/Esperanto-mega/Ghost/blob/main/data.py) · [Training loss](https://github.com/Esperanto-mega/Ghost/blob/main/finetune.py)
+1. **Give related items a shared prefix with SKT.** Skeleton-founded tokenization first applies residual K-means to the text embeddings of frequently observed *head* items. Each *tail* item borrows the four-token prefix of its nearest head item. Two more tokens encode the difference between the tail embedding and the reconstruction of that prefix. The microphone above shares four tokens with the clip and adds `<e_143><f_232>`. A final `<p_…>` token distinguishes items that would otherwise have identical codes. [SKT implementation](RQ-KMeans/main.py)
+2. **Teach the language model what the tokens mean.** The warm-up stage adds SID tokens to the vocabulary. Its five tasks connect item text with SIDs in both directions, combine item text and interaction history for recommendation, retrieve items from queries, and describe user preferences. [Warm-up code](warm_up.py)
+3. **Distinguish competing items with AUO.** Asymmetric unlikelihood optimization raises the likelihood of the observed next item and penalizes tokens in a sampled alternative. The paper focuses on popular items competing with relevant tail targets. The released sampler builds pools in both directions, across the head/tail split. It retrieves up to 50 neighbors by embedding similarity, keeps K candidates with the shortest shared SID prefixes, and samples one per training example. [Negative sampling](data.py) · [Training loss](finetune.py)
 
 ![Head and tail hit rates, recommendation counts, and the gap across model sizes](https://github.com/user-attachments/assets/bdb38a11-58a0-4f78-935e-6a6485f7232f)
 
@@ -26,7 +26,7 @@ These entries come from the released `Instruments` index. The raw ID is the key 
 ## Inspect the data without a GPU
 
 ```bash
-git clone https://github.com/Esperanto-mega/Ghost.git
+git clone --branch Astra-6.3-Impro https://github.com/Esperanto-mega/Ghost.git
 cd Ghost
 python3 - <<'PY'
 import json
@@ -56,10 +56,10 @@ python3 -m venv .venv
 source .venv/bin/activate
 ```
 
-Install a CUDA build of PyTorch compatible with your driver in the active environment, then install the remaining dependencies. The example selects Transformers and PEFT versions for the Trainer API used here. The repository does not pin a full environment. On the default two-GPU setup, the check should print `2 True` (the count can be higher if more GPUs are visible). [PyTorch installation options](https://pytorch.org/get-started/locally/)
+Install a CUDA build of PyTorch compatible with your driver in the active environment, then install the remaining dependencies. The example selects Transformers, Accelerate and PEFT versions for the Trainer API used here. The repository does not pin a full environment. On the default two-GPU setup, the check should print `2 True` (the count can be higher if more GPUs are visible). [PyTorch installation options](https://pytorch.org/get-started/locally/)
 
 ```bash
-python -m pip install "transformers==4.51.3" "peft==0.15.2" accelerate deepspeed numpy tqdm sentencepiece
+python -m pip install "transformers==4.51.3" "peft==0.15.2" "accelerate==1.6.0" deepspeed numpy tqdm sentencepiece filelock
 python -c "import torch; print(torch.cuda.device_count(), torch.cuda.is_bf16_supported())"
 ```
 
@@ -131,6 +131,10 @@ bash stage_2.sh
 
 The default run trains for eight epochs and writes to `./ckpt/Instruments/stage_2`. `K=5` is the number of negative candidates retained per target. `ALPHA=0.1` weights the unlikelihood term.
 
+By default, the first Stage 2 process builds the hard-negative pool in `./data/Instruments/.ghost-cache/`. Other processes that share the directory reuse the same ordered candidates. Every training example still draws a negative at random. Each process reads the embedding file to compute its hash. Changing the embedding bytes, ordered SID index, head split, K, retrieval width or cache version selects a new cache entry.
+
+For a read-only dataset, run `NEGATIVE_CACHE_DIR=./ckpt/negative-cache bash stage_2.sh` to select a writable directory that supports file locks and atomic renames. To disable caching, use `NEGATIVE_CACHE_DIR=off bash stage_2.sh`. The equivalent option for `finetune.py` is `--negative_cache_dir`.
+
 ### 4. Evaluate and read the results
 
 Fill in both assignments in `run_test_ddp.sh`. In the default full-model run, the evaluator loads the model and tokenizer from `CKPT_PATH`. The launcher also passes `BASE_MODEL`, which supplies the backbone weights when evaluating an adapter with `--lora`.
@@ -144,7 +148,11 @@ CKPT_PATH=./ckpt/Instruments/stage_2
 bash run_test_ddp.sh
 ```
 
-The launcher predicts SIDs with 20 beams and writes `./ckpt/Instruments/stage_2/results.json`. Start with `mean_results`, the average over prompt templates (only template 0 by default). Individual scores are in `all_prompt_results`.
+The launcher starts with **4 users per GPU and 20 beams per user**. It groups similar-length SeqRec histories on each rank and left-pads the prompts. If generation runs out of GPU memory, that rank halves its batch limit and retries with the same beam width. A single-user OOM stops the run.
+
+Use `TEST_BATCH_SIZE=1 bash run_test_ddp.sh` for the previous single-user order. Direct calls to `test_ddp.py` still default to `--test_batch_size 1`. The evaluator prints the checkpoint's generation settings and preserves its sampling mode. If `do_sample` is enabled, changes to batch size, order or retries can change predictions even with the same seed.
+
+The launcher writes `./ckpt/Instruments/stage_2/results.json`. Start with `mean_results`, the average over prompt templates (only template 0 by default). Individual scores are in `all_prompt_results`.
 
 | Result field | What it tells you |
 | --- | --- |
@@ -154,6 +162,34 @@ The launcher predicts SIDs with 20 beams and writes `./ckpt/Instruments/stage_2/
 | `ARP@10` | Mean training interaction count of the top-ten recommendations. Higher values indicate more popular recommendations. |
 
 For a concrete comparison, the preprint reports a tail hit@10 of **0.0173** for Ghost and **0.0040** for LC-Rec on Instruments. Their overall hit@10 scores are **0.1017** and **0.1046**, respectively. Reading both columns shows the gain on rare targets and its cost in overall accuracy. [Table I of the preprint](https://arxiv.org/pdf/2605.16825#page=7)
+
+## Training and evaluation performance
+
+| Path | What changes on this branch |
+| --- | --- |
+| [Training loss](response_model.py) | With Qwen2 and `--only_train_response`, both stages apply the full vocabulary projection only at supervised positions. The checkpoint loads with `AutoModelForCausalLM`. |
+| [Stage 2 batches](collator.py) | [Group training histories by length](length_sampler.py). For SeqRec with the Qwen2 fast tokenizer and added SID tokens, encode each prompt once and append cached positive and negative SID tokens plus EOS. Other response formats use full-text tokenization. |
+| [Evaluation](test_ddp.py) | Without `--filter_items`, decode only the generated suffix of the highest-ranked beams needed by all metrics (10 by default) and skip per-step vocabulary score storage. Filtering retains all candidates and scores for reranking. Each rank accumulates metrics locally and reduces once per prompt template. |
+
+Run the offline regression suite from the repository root with the dependencies above. The tests use local fixtures and a randomly initialized tiny Qwen2.
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+### Measurements on Instruments
+
+These checks used macOS arm64, PyTorch 2.5.1, Transformers 4.51.3 and the Qwen2.5-3B-Instruct tokenizer. The CPU timings used one Torch thread with tokenizer parallelism disabled and synthetic FP32 embeddings of shape `[9922, 2048]` (seed 42).
+
+| Check | Reference | Optimized | Scope |
+| --- | ---: | ---: | --- |
+| Stage 2 collation, 8 pairs | 4.41 ms | 1.04 ms | Median of five runs over 256 prebuilt batches. All six tensors matched [the previous implementation](https://github.com/Esperanto-mega/Ghost/commit/3b444d0a41b0618bf707214826b5075614327654). |
+| Negative pool, K = 5 | 420 ms | 45 ms | Median of three builds versus three cache hits including hashing. All 9,922 ordered candidate lists matched. |
+| Padding in evaluation prompts | 25.29% | 0.29% | Same 24,772 users, template 0, two simulated shards and batch size 4 in both cases. Compared shuffled and length-grouped batches. |
+
+For 20 beams, 10 generated tokens and 153,217 vocabulary entries, the omitted FP32 score history would occupy about **116.9 MiB per user**. Earlier EOS reduces that amount.
+
+A two-process CPU check with fixed candidates matched the previous evaluator's metrics with filtering both on and off, including an empty shard. End-to-end GPU throughput, peak memory and recommendation quality still need measurement on the target hardware and checkpoint.
 
 <a id="rebuild"></a>
 

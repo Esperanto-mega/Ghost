@@ -1,45 +1,20 @@
 import math
 
+
 def get_topk_results(predictions, scores, targets, k, all_items=None):
+    """Unscored sequences are already in descending beam order."""
     results = []
-    B = len(targets)
-    predictions = [_.split("Response:")[-1] for _ in predictions]
-    predictions = [_.strip().replace(" ","") for _ in predictions]
-    
-    # print('predictions:',predictions)
-    # print('targets:',targets)
-
-    if all_items is not None:
-        for i, seq in enumerate(predictions):
-            if seq not in all_items:
-                scores[i] = -1000
-                
-    # print('scores:', scores)
-
-    for b in range(B):
-        batch_seqs = predictions[b * k: (b + 1) * k]
-        batch_scores = scores[b * k: (b + 1) * k]
-
-        pairs = [(a, b) for a, b in zip(batch_seqs, batch_scores)]
-        sorted_pairs = sorted(pairs, key=lambda x: x[1], reverse=True)
-        target_item = targets[b]
-        one_hits = []
-        one_items = []
-        for sorted_pred in sorted_pairs:
-            one_items.append(sorted_pred[0])
-            if sorted_pred[0] == target_item:
-                one_hits.append(1)
-            else:
-                one_hits.append(0)
-
-        results.append({
-            "hits": one_hits,
-            "items": one_items
-            })
-        
-    # print('results:',results)
-
+    for i, target in enumerate(targets):
+        batch = slice(i * k, (i + 1) * k)
+        items = [text.split("Response:")[-1].strip().replace(" ", "") for text in predictions[batch]]
+        if scores is not None:
+            # Preserve the original -1000 penalty and stable ordering for ties.
+            ranked = [(item, score if all_items is None or item in all_items else -1000)
+                      for item, score in zip(items, scores[batch])]
+            items = [item for item, score in sorted(ranked, key=lambda pair: pair[1], reverse=True)]
+        results.append({"hits": [int(item == target) for item in items], "items": items})
     return results
+
 
 def get_metrics_results(topk_results, metrics):
     res = {}
@@ -81,11 +56,14 @@ def hit_k(topk_results, k):
 class EvaluationMetrics:
     """Additive statistics with the same layout on every rank, including empty shards."""
 
+    exposure_cutoffs = (1, 5, 10)
+
     def __init__(self, metrics):
         self.metrics = metrics
+        self.max_k = max(*self.exposure_cutoffs, *(int(m.split("@")[1]) for m in metrics))
         self.sums = {f"{group}_{key}": 0 for group in ("Head", "Tail")
                      for key in ["count", *metrics]}
-        for k in (1, 5, 10):
+        for k in self.exposure_cutoffs:
             for key in ("head", "tail", "items_head", "items_tail", "ARP"):
                 self.sums[f"{key}@{k}"] = 0
 
@@ -96,7 +74,7 @@ class EvaluationMetrics:
             for metric, value in get_metrics_results([result["hits"]], self.metrics).items():
                 self.sums[f"{group}_{metric}"] += value
 
-            for k in (1, 5, 10):
+            for k in self.exposure_cutoffs:
                 items = result["items"][:k]
                 for name, ids in (("head", head_ids), ("tail", tail_ids)):
                     count = sum(item in ids for item in items)
@@ -116,7 +94,7 @@ class EvaluationMetrics:
                 if count:
                     results[f"{group}_{metric}"] = sums[f"{group}_{metric}"] / count
 
-        for k in (1, 5, 10):
+        for k in self.exposure_cutoffs:
             for name, gh in (("head", gh_head), ("tail", gh_tail)):
                 count = int(sums[f"{name}@{k}"])
                 results[f"{name}@{k}"] = f"{count}/{total}={count/total:.6f}"

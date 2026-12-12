@@ -18,7 +18,7 @@ torchrun --nproc_per_node=2 --master_port=23320 test_ddp.py \
     --dataset $DATASET \
     --data_path $DATA_PATH \
     --results_file $RESULTS_FILE \
-    --test_batch_size 1 \
+    --test_batch_size "${TEST_BATCH_SIZE:-4}" \
     --num_beams 20 \
     --test_prompt_ids 0 \
     --index_file $INDEX \

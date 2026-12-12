@@ -74,6 +74,8 @@ def parse_train_args(parser):
     parser.add_argument("--head_items", type=str, default="./data/Instruments/Instruments.inter.json")
     parser.add_argument("--embed_file", type=str, default="./data/Instruments/Instruments.item.qwen2.5_3b.test.pt")
     parser.add_argument("--negative_k", type=int, default=5)
+    parser.add_argument("--negative_cache_dir", default=None,
+                        help="AUO pool cache (default: <data_path>/<dataset>/.ghost-cache, 'off' disables it)")
 
     parser.add_argument("--lora_r", type=int, default=8)
     parser.add_argument("--lora_alpha", type=int, default=32)
