@@ -11,6 +11,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, AutoConfig
 
 from utils import *
 from collator import Collator
+from response_model import Qwen2ForCausalLM, ResponseCollator
 
 def train(args):
 
@@ -49,7 +50,11 @@ def train(args):
     collator = Collator(args, tokenizer)
 
 
-    model = AutoModelForCausalLM.from_pretrained(
+    model_cls = AutoModelForCausalLM
+    if args.only_train_response and config.model_type == "qwen2":
+        model_cls = Qwen2ForCausalLM
+        collator = ResponseCollator(collator)
+    model = model_cls.from_pretrained(
         args.base_model,
         torch_dtype=torch.bfloat16,
         device_map=device_map,

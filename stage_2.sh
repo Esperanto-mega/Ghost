@@ -1,5 +1,4 @@
 export WANDB_MODE=disabled
-export CUDA_LAUNCH_BLOCKING=1
 export CUDA_VISIBLE_DEVICES=0,1
 
 DATA_PATH=./data

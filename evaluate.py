@@ -77,3 +77,51 @@ def hit_k(topk_results, k):
             hit += 1
     return hit
 
+
+class EvaluationMetrics:
+    """Additive statistics with the same layout on every rank, including empty shards."""
+
+    def __init__(self, metrics):
+        self.metrics = metrics
+        self.sums = {f"{group}_{key}": 0 for group in ("Head", "Tail")
+                     for key in ["count", *metrics]}
+        for k in (1, 5, 10):
+            for key in ("head", "tail", "items_head", "items_tail", "ARP"):
+                self.sums[f"{key}@{k}"] = 0
+
+    def update(self, results, targets, head_ids, tail_ids, popularity):
+        for result, target in zip(results, targets):
+            group = "Head" if target in head_ids else "Tail"
+            self.sums[f"{group}_count"] += 1
+            for metric, value in get_metrics_results([result["hits"]], self.metrics).items():
+                self.sums[f"{group}_{metric}"] += value
+
+            for k in (1, 5, 10):
+                items = result["items"][:k]
+                for name, ids in (("head", head_ids), ("tail", tail_ids)):
+                    count = sum(item in ids for item in items)
+                    self.sums[f"{name}@{k}"] += int(count > 0)
+                    self.sums[f"items_{name}@{k}"] += count
+                self.sums[f"ARP@{k}"] += sum(popularity.get(item, 0) for item in items)
+
+    def compute(self, gh_head, gh_tail):
+        # Divide and take absolute values only after summing across ranks.
+        sums = self.sums
+        total = int(sums["Head_count"] + sums["Tail_count"])
+        results = {}
+        for metric in self.metrics:
+            results[metric] = (sums[f"Head_{metric}"] + sums[f"Tail_{metric}"]) / total
+            for group in ("Head", "Tail"):
+                count = sums[f"{group}_count"]
+                if count:
+                    results[f"{group}_{metric}"] = sums[f"{group}_{metric}"] / count
+
+        for k in (1, 5, 10):
+            for name, gh in (("head", gh_head), ("tail", gh_tail)):
+                count = int(sums[f"{name}@{k}"])
+                results[f"{name}@{k}"] = f"{count}/{total}={count/total:.6f}"
+                results[f"GU_{name}@{k}"] = sums[f"items_{name}@{k}"] / (total * k) - gh
+            results[f"MGU@{k}"] = 0.5 * (abs(results[f"GU_head@{k}"]) + abs(results[f"GU_tail@{k}"]))
+            results[f"ARP@{k}"] = sums[f"ARP@{k}"] / (total * k)
+        return results
+

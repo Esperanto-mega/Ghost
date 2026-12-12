@@ -8,6 +8,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, AutoConfig
 
 from utils import *
 from collator import Collator, ULCollator
+from length_sampler import seqrec_sampler
+from response_model import Qwen2ForCausalLM, ResponseCollator
 from transformers import Trainer
 
 import torch.nn.functional as F
@@ -17,7 +19,17 @@ class ULTrainer(Trainer):
         super().__init__(*args, **kwargs)
         self.ul_alpha = ul_alpha
 
+    def _get_train_sampler(self):
+        sampler = seqrec_sampler(self.train_dataset, self.processing_class,
+                                 self.args.train_batch_size, self.args.seed,
+                                 lambda: int(self.state.epoch or 0))
+        return sampler if sampler is not None else super()._get_train_sampler()
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        if "response_positions" in inputs:
+            outputs = model(**inputs, ul_alpha=self.ul_alpha)
+            return (outputs.loss, outputs) if return_outputs else outputs.loss
+
         pos_input_ids = inputs["input_ids"]
         pos_attention_mask = inputs["attention_mask"]
         pos_labels = inputs["labels"]
@@ -122,7 +134,11 @@ def train(args):
 
     collator = ULCollator(args, tokenizer)
 
-    model = AutoModelForCausalLM.from_pretrained(
+    model_cls = AutoModelForCausalLM
+    if args.only_train_response and config.model_type == "qwen2":
+        model_cls = Qwen2ForCausalLM
+        collator = ResponseCollator(collator)
+    model = model_cls.from_pretrained(
         args.base_model,
         # dtype=torch.bfloat16,
         torch_dtype=torch.bfloat16,
