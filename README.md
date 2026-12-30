@@ -28,7 +28,7 @@ These entries come from the released `Instruments` index. The raw ID is the key 
 ## Inspect the data without a GPU
 
 ```bash
-git clone --branch Astra-6.3-Impro https://github.com/Esperanto-mega/Ghost.git
+git clone --branch Astra-Ghost-T5 https://github.com/Esperanto-mega/Ghost.git
 cd Ghost
 python3 - <<'PY'
 import json
