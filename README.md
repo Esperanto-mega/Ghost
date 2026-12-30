@@ -4,6 +4,8 @@
 
 Ghost is a generative recommender. Given a user's interactions in time order, it predicts the next item by spelling out its **semantic ID (SID)**, one token at a time. Popular items appear in many training histories, so their IDs can win even when a less frequent item fits the user better. Ghost addresses that bias in two places. It gives long-tail items IDs that express how they differ from related popular items, then trains the model to distinguish plausible alternatives when predicting the next item.
 
+For a lightweight recommendation backbone trained from scratch, use the [small T5 version](#small-t5-backbone). It retains Ghost's SKT identifiers and AUO loss without loading pretrained language-model weights.
+
 [NeurIPS 2026 paper · Towards Pareto Optimality in Popularity Debiasing for Generative Recommender Systems](https://neurips.cc/virtual/2026/poster/148459) · [arXiv preprint](https://arxiv.org/abs/2605.16825) · [Datasets](https://drive.google.com/drive/folders/1RcJ2M1l5zWPHYuGd9l5Gibcs5w5aI3y6)
 
 ## How Ghost works, with two real items
@@ -163,6 +165,77 @@ The launcher writes `./ckpt/Instruments/stage_2/results.json`. Start with `mean_
 
 For a concrete comparison, the preprint reports a tail hit@10 of **0.0173** for Ghost and **0.0040** for LC-Rec on Instruments. Their overall hit@10 scores are **0.1017** and **0.1046**, respectively. Reading both columns shows the gain on rare targets and its cost in overall accuracy. [Table I of the preprint](https://arxiv.org/pdf/2605.16825#page=7)
 
+## Small T5 backbone
+
+[train_t5.py](train_t5.py) trains an encoder–decoder T5 on integer SID sequences, without natural-language prompts, a pretrained LM tokenizer, or pretrained recommendation-backbone weights. [t5_model.py](t5_model.py) implements the following dimensions from [TIGER, Section 4](https://arxiv.org/html/2305.05065#S4):
+
+| Setting | Value |
+| --- | --- |
+| Encoder / decoder layers | 4 / 4 |
+| Input / hidden dimension | 128 |
+| Attention heads / per-head dimension | 6 / 64 |
+| Feed-forward dimension / activation | 1024 / ReLU |
+| Dropout | 0.1 |
+| Vocabulary | Observed SKT tokens + 2,000 hashed user tokens + PAD and EOS |
+| Input | Hashed user token, up to 20 recent items' SIDs, EOS |
+| Target | Next item's complete variable-length SID, EOS |
+
+The vocabulary is built from the supplied index and saved in the model configuration. Training, resume, and evaluation check the index fingerprint to prevent silently changing the item-to-SID mapping. User hashing is deterministic across processes. Parameter count is printed at startup; it depends on the SID vocabulary. These are the paper's stated dimensions implemented in Hugging Face T5, not a claim to reproduce the paper's reported 13M parameter count or recommendation scores.
+
+**Inputs.** Reuse `*.inter.json`, `*.RQK.index.json`, `*.head.json`, and the item embedding tensor used by Ghost's AUO sampler. The released SKT index remains unchanged, including its longer tail-item identifiers. Embeddings are an offline input for candidate construction, not the trainable recommendation backbone. No item text is encoded during T5 training. A new text encoder or newly built index is a separate experimental change.
+
+Install PyTorch 2.4 or later for your hardware, then the T5 training dependencies:
+
+```bash
+python -m pip install "transformers==4.51.3" "accelerate==1.6.0" numpy tqdm filelock
+```
+
+Train on one GPU from the repository root:
+
+```bash
+python train_t5.py \
+    --dataset Instruments --data_path ./data \
+    --embed_file ./data/Instruments/Instruments.item.embedding.pt \
+    --output_dir ./ckpt/Instruments/t5 \
+    --per_device_batch_size 256 --max_steps 200000 \
+    --ul_alpha 0.1 --negative_k 5 --bf16
+```
+
+Omit `--bf16` on hardware without BF16 support; `--use_cpu` enables CPU smoke runs. The index, interactions and head split default to `<data_path>/<dataset>/<dataset>.{RQK.index,inter,head}.json`; override `--index_file`, `--inter_file` or `--head_items` when needed. An NLL-only ablation runs with `--ul_alpha 0` and does not require `--embed_file`. The T5 path trains next-item prediction directly and does not use the LLM's text/SID warm-up tasks.
+
+AUO uses the existing cached head-to-tail and tail-to-head candidate pools, sampling one negative per training example. The loss is positive token-mean NLL plus `ul_alpha` times negative token-mean unlikelihood, including EOS and excluding padding. Histories are encoded once for each positive/negative pair; only the short decoder targets are expanded. The loss uses independent token means per microbatch, as in the existing Ghost trainer.
+
+The default optimizer is Adafactor with an explicit learning rate. The schedule follows TIGER's stated recipe: 0.01 for the first 10,000 optimizer steps, followed by inverse-square-root decay. Default training length is 200,000 steps; TIGER used 100,000 for Toys. Ghost's AUO and variable SID lengths remain adaptations, and validation NLL selects the best checkpoint here. Checkpoints are evaluated/saved every 2,000 steps by default (`--save_steps`), with two checkpoints retained. Final weights and configuration are written to `--output_dir`.
+
+For two GPUs and the same global batch size of 256, use 128 examples per device:
+
+```bash
+torchrun --standalone --nproc_per_node=2 train_t5.py \
+    --dataset Instruments --data_path ./data \
+    --embed_file ./data/Instruments/Instruments.item.embedding.pt \
+    --output_dir ./ckpt/Instruments/t5 \
+    --per_device_batch_size 128 --max_steps 200000 --bf16
+```
+
+To resume, repeat the training command with `--resume_from_checkpoint ./ckpt/Instruments/t5/checkpoint-2000`. Keep the same index, history limit, AUO weight, batch configuration and input files. `--max_steps` is the total step budget, not the number of additional steps. The global batch size is `per_device_batch_size × number_of_processes × gradient_accumulation_steps`. Trainer prefetches examples before restoring RNG state on resume, so sampled AUO negatives can differ from an uninterrupted run; bitwise equivalence is not guaranteed.
+
+Evaluate with [test_t5.py](test_t5.py):
+
+```bash
+python test_t5.py \
+    --dataset Instruments --data_path ./data \
+    --ckpt_path ./ckpt/Instruments/t5 \
+    --test_batch_size 64 --num_beams 20
+```
+
+The evaluator uses full-catalog, deterministic beam search constrained to the supplied SID trie, with `length_penalty=1.0` by default. This is distinct from the LLM evaluator's default unconstrained decoding; use the same decoding protocol when comparing backbones. EOS is valid after complete head or tail SIDs, and predictions are deduplicated before scoring. Previously interacted items remain eligible. The split is chronological leave-one-out: training excludes the last two interactions, validation predicts the penultimate item, and testing predicts the last. `--split valid` evaluates the validation targets.
+
+Results are saved to `<ckpt_path>/results_t5_test.json`. `mean_results` includes Recall@5/10 (also named `hit@5/10`), NDCG@5/10, head/tail hit rates, MGU and ARP. The same command supports `torchrun --standalone --nproc_per_node=2`; evaluation shards never pad or duplicate users. Set `--device cpu` for CPU evaluation. For CPU training under `torchrun`, also set `ACCELERATE_TORCH_DEVICE=cpu` with `--use_cpu`: this avoids Accelerate 1.6 passing `cpu:0` to the optimizer-state loader on resume. Standard `AutoModelForSeq2SeqLM.from_pretrained(checkpoint)` can load the saved weights; use `GhostT5ForConditionalGeneration` when continuing AUO training.
+
+Validation used PyTorch 2.5.1, Transformers 4.51.3 and Accelerate 1.6.0 on CPU. All 21 regression tests passed. A two-step NLL smoke run loaded the released Instruments data (131,837 training examples): the model has 4,914,560 parameters and 3,554 vocabulary entries. Two-process AUO training, gradient checkpointing and resume passed with a synthetic fixture; single-process and two-process evaluation metrics matched on an uneven three-user split, and an empty evaluation shard also completed. Synthetic-fixture scores and short smoke runs are not recommendation-quality measurements.
+
+This path removes the large pretrained backbone, language vocabulary, instruction tokens, and duplicate history encoding for AUO. Actual throughput, peak GPU memory, and accuracy still need measurement on the target dataset and hardware.
+
 ## Training and evaluation performance
 
 | Path | What changes on this branch |
@@ -171,7 +244,7 @@ For a concrete comparison, the preprint reports a tail hit@10 of **0.0173** for 
 | [Stage 2 batches](collator.py) | [Group training histories by length](length_sampler.py). For SeqRec with the Qwen2 fast tokenizer and added SID tokens, encode each prompt once and append cached positive and negative SID tokens plus EOS. Other response formats use full-text tokenization. |
 | [Evaluation](test_ddp.py) | Without `--filter_items`, decode only the generated suffix of the highest-ranked beams needed by all metrics (10 by default) and skip per-step vocabulary score storage. Filtering retains all candidates and scores for reranking. Each rank accumulates metrics locally and reduces once per prompt template. |
 
-Run the offline regression suite from the repository root with the dependencies above. The tests use local fixtures and a randomly initialized tiny Qwen2.
+Run the offline regression suite from the repository root with the T5 dependencies above and `peft==0.15.2` for the existing LLM tests. The tests use local fixtures and randomly initialized tiny Qwen2 and T5 models. T5 checks cover token-mean losses and gradients, variable-length SID generation, checkpoint reload, and training resume with gradient checkpointing.
 
 ```bash
 python -m unittest discover -s tests -v
